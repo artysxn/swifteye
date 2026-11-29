@@ -3,6 +3,22 @@
 Built 24 Nov 2026 on the PC. Background and every test: AGENTS.md section 8l. Setting it up on another machine (the Mac):
 `MAC_HANDOFF.md` in this folder.
 
+## SYSTEM RULES (owner, 28 Nov 2026)
+1. **Paper must always match real as closely as possible.** Every paper bot carries the real mechanics: `exit_settle_ms` 650 and
+   `exit_retry_ms` 400 (a sale is refused until the bought shares are in the account), `keeper_max_position_shares` = the keeper's
+   per-token cap with `keeper_cap_net`, `pair_cash_lock` (a pair's dollar is locked until the result), `place_delay_ms` /
+   `cancel_delay_ms` as measured on real orders, `exit_keep_shares` 0.02. A new bot gets them from its first start; when real
+   money shows a new behaviour, paper and the replay engine follow the same day.
+2. **Replays and the backtest must match reality as closely as possible.** Use the live trade stream (`--trades`) and, where
+   recorded, the live decision moments (`--decisions`); report every result with what of reality it does not model.
+3. **Which way to close a gap** (owner, same day): there is no strict rule to make paper like real OR real like paper; where both
+   are possible, choose the more profitable one (change real where it can do what paper does and that earns more; change paper and
+   the replay where real cannot, e.g. Polymarket's settlement delay).
+4. **Fixes apply backwards** (owner, same day): a fix to an issue is also applied to backtest / replay history (a bot that traded
+   the wrong game: future replays fix that part of its history). Known faults go into the replay's fixes file.
+5. **Always the current rules on all the data** (owner, same day): the backtest and the replays, while identical to reality, always
+   run the CURRENT ruleset and are extended to include the newest recorded data; old totals are never quoted as current.
+
 ## What it is
 
 A Python program next to the collector. On paper (the default, and what runs now) it places **no orders anywhere**.
@@ -68,6 +84,21 @@ past 1 GB, after which it grew 100 MB a minute and did not recover by itself (1.
 writer also dropped 22 batches, "db write failed: database is locked"). Cure: stop the bot and the collector, run
 `PRAGMA wal_checkpoint(TRUNCATE)` on the database (39 s), start both. With the bot running the file stays under
 20 MB and nothing is dropped.
+
+## Two bots on one feed: `duo.py` (25 Nov 2026, Mac)
+
+    python -I -u tools/maker/duo.py --db run/oddsfeed.db --data run/maker --also run/maker_b
+
+The first bot (`--data`) is `paperbot.py` unchanged. Every further folder (`--also`) is one more PAPER bot with its own
+`config.json`, wallet, journal and status, given the same games, the same decisions (computed once) and the same
+trades. A second bot can differ by any setting, and has two rules the first has not: `strong_mult: 1` (one order
+size) and `sweep_stop_c: 2` (when an entry fills and the real trade printed 2c or more through our recorded quote,
+the holding is sold at the bid a second later, taker fee included); and `strong_call_c` sets its own doubling line
+(the model's stored line, 0.642c, turned out to sit below the deployed model's median call of about 1.0c, so the
+first bot doubles three orders in four). A second bot never mirrors to the order keeper
+and refuses real money. Tools: `check.py --also "B=FOLDER"` (one look, with the bots side by side from the youngest
+one's start), `chart.py --compare "B=FOLDER"` (both on one scale), `telegram_notify.py --compare "B=FOLDER"` (send-only
+Telegram digests and the picture). Why these two rules: the first night's fills, night log 25 Nov 03:15.
 
 ## What the paper run can and cannot show
 

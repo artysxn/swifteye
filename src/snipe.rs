@@ -150,6 +150,14 @@ fn warm_pages(real_money_on: bool) -> bool {
     !real_money_on
 }
 
+/// LEAN MODE (25 Nov 2026, the 8 GB Mac): a file named `lean` next to the database switches off the work that only
+/// makes web pages open faster: the page warmer below (24-h rankings + snipe simulation every 25 s) and the Telegram
+/// loop's whole-dataset replay every 5 min. Recording, the bots and the API are untouched. Delete the file to undo
+/// (read on every loop, no restart needed).
+pub fn lean(app: &App) -> bool {
+    app.db_path.parent().map(|d| d.join("lean").exists()).unwrap_or(false)
+}
+
 /// Keep the default Rankings view (last 24 h, default thresholds) warm, so pages open instantly.
 pub fn spawn_warmer(app: Arc<App>) {
     // Real Kalshi spreads for the hours before real quotes were recorded (once per start).
@@ -163,7 +171,7 @@ pub fn spawn_warmer(app: Arc<App>) {
     tokio::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_secs(20)).await;
         loop {
-            if !warm_pages(crate::bots::mode(crate::bots::SNIPE) == Some(true)) {
+            if !warm_pages(crate::bots::mode(crate::bots::SNIPE) == Some(true)) || lean(&app) {
                 tokio::time::sleep(std::time::Duration::from_secs(60)).await;
                 continue;
             }

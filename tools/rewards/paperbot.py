@@ -143,6 +143,7 @@ def simulate(T, B, C, end, cond, TR, K, d, enter, exit_, L, vol_max=300, days_mi
     slot_secs = 0.0; entries = 0; hold = []
     by_hour = collections.defaultdict(lambda: [0.0, 0.0, 0.0])        # hour -> reward, fills A, slot secs
     by_mkt = collections.defaultdict(lambda: [0.0, 0.0])                # market -> reward, live seconds
+    by_md = collections.defaultdict(float)                               # (market, UTC day) -> reward: Polymarket pays nothing under $1
     tr_idx = {}
     def tr_of(i):
         if i not in tr_idx: tr_idx[i] = sorted(TR.get(cond[i], []))
@@ -195,6 +196,7 @@ def simulate(T, B, C, end, cond, TR, K, d, enter, exit_, L, vol_max=300, days_mi
                     rew_hi += g * q / (q + oh); rew_lo += g * q / (q + ol)
                     by_hour[(t_a // 3600)][0] += g * q / (q + oh)
                     by_mkt[int(i)][0] += g * q / (q + oh)
+                    by_md[(int(i), int(t_a // 86400))] += g * q / (q + oh)
             tr = tr_of(i)
             hit_b = h['on_b'] and (any(t_a <= t[0] < t_b and t[2] < 0 and t[1] <= h['bid'] + 1e-9 for t in tr) or (np.isfinite(ra2[i]) and ra2[i] <= h['bid'] + 1e-9))
             hit_a = h['on_a'] and (any(t_a <= t[0] < t_b and t[2] > 0 and t[1] >= h['ask'] - 1e-9 for t in tr) or (np.isfinite(rb2[i]) and rb2[i] >= h['ask'] - 1e-9))
@@ -221,7 +223,7 @@ def simulate(T, B, C, end, cond, TR, K, d, enter, exit_, L, vol_max=300, days_mi
     res = dict(K=K, d=d, enter=enter, exit=exit_, L=L, hours=hours, slots=slot_secs / 3600 / max(hours, 1e-9), rew_hi=rew_hi, rew_lo=rew_lo, nf=len(fills), fa=fa,
                fb1=sum(f['b1'] for f in fills if f['b1'] is not None), fbl=sum(f['bl'] for f in fills if f['bl'] is not None), entries=entries,
                hold=float(np.median(hold)) if hold else float('nan'), net_day=(rew_hi + fa) / max(hours, 1e-9) * 24, markets=len({f['i'] for f in fills}))
-    if detail: res['fills'] = fills; res['by_hour'] = {int(h): v for h, v in by_hour.items()}; res['by_mkt'] = dict(by_mkt)
+    if detail: res['fills'] = fills; res['by_hour'] = {int(h): v for h, v in by_hour.items()}; res['by_mkt'] = dict(by_mkt); res['by_md'] = dict(by_md)
     return res
 
 

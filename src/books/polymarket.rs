@@ -170,6 +170,8 @@ struct Row {
     ask: Option<f64>,
     last: Option<f64>,
     depth: crate::engine::Depth,
+    /// The same without our own resting real orders (None: we had none on this token).
+    own: Option<crate::engine::OwnTop>,
 }
 
 /// Token id -> (its game, the outcome it prices).
@@ -190,6 +192,21 @@ impl Tok {
         }
         let lv = |m: &std::collections::BTreeMap<i64, f64>| m.iter().map(|(k, s)| (*k as f64 / 1000.0, *s)).collect::<Vec<_>>();
         crate::engine::Depth::from_levels(&lv(&self.bids), &lv(&self.asks))
+    }
+    /// 28 Nov 2026 (the clean book): this token's top of book without our own resting real orders, or None when we have none
+    /// here or the full book is not known (then the raw top stands).
+    fn without_own(&self, tid: &str) -> Option<crate::engine::OwnTop> {
+        let (ob, oa) = crate::maker::own_on(tid)?;
+        if self.bids.is_empty() && self.asks.is_empty() {
+            return None;
+        }
+        let lv = |m: &std::collections::BTreeMap<i64, f64>| m.iter().map(|(k, s)| (*k as f64 / 1000.0, *s)).collect::<Vec<_>>();
+        let (b, a) = (crate::maker::without_own(&lv(&self.bids), &ob), crate::maker::without_own(&lv(&self.asks), &oa));
+        Some(crate::engine::OwnTop {
+            bid: b.iter().map(|l| l.0).fold(None, |m: Option<f64>, p| Some(m.map_or(p, |x| x.max(p)))),
+            ask: a.iter().map(|l| l.0).fold(None, |m: Option<f64>, p| Some(m.map_or(p, |x| x.min(p)))),
+            depth: crate::engine::Depth::from_levels(&b, &a),
+        })
     }
     fn mid(&self) -> Option<f64> {
         let (b, a) = (self.bid?, self.ask?);
@@ -371,7 +388,8 @@ async fn stream(
                         changed.dedup();
                         for tid in changed {
                             if let Some(t) = toks.get(&tid) {
-                                rows.push(Row { recv, server_ts: t.server_ts, bid: t.bid, ask: t.ask, last: t.last, depth: t.depth, tid });
+                                let own = t.without_own(&tid);
+                                rows.push(Row { recv, server_ts: t.server_ts, bid: t.bid, ask: t.ask, last: t.last, depth: t.depth, own, tid });
                             }
                         }
                     }
@@ -687,6 +705,7 @@ async fn apply(app: &Arc<App>, events: &[PmEvent], index: &TokIndex<'_>, toks: &
             ask: r.ask,
             last: r.last,
             depth: r.depth,
+            own: r.own,
         });
     }
     app.emit(writes).await;

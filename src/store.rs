@@ -233,6 +233,12 @@ pub fn open(path: &Path) -> Result<Connection> {
     // Kalshi's own time of the order-book change behind those two (24 Nov 2026), so the delay of
     // the recording can be read off the table itself.
     let _ = c.execute("ALTER TABLE kalshi_quotes ADD COLUMN book_ts_ms INTEGER", []);
+    // The clean book (28 Nov 2026): the top of book without our own resting real orders. own = 1 when we had orders on that
+    // token (then x_* hold the clean values; x_bid NULL = no bid but ours), NULL otherwise (the raw columns are clean).
+    let _ = c.execute("ALTER TABLE pm_quotes ADD COLUMN own INTEGER", []);
+    for col in ["x_bid", "x_ask", "x_bid_size", "x_ask_size", "x_bid_depth", "x_ask_depth"] {
+        let _ = c.execute(&format!("ALTER TABLE pm_quotes ADD COLUMN {col} REAL"), []);
+    }
     Ok(c)
 }
 
@@ -419,7 +425,7 @@ fn flush(c: &mut Connection, buf: &mut Vec<Write>) -> Result<()> {
              ON CONFLICT(id) DO UPDATE SET sr_id=COALESCE(matches.sr_id, excluded.sr_id)",
         )?;
         let mut ins_pm = tx.prepare_cached(
-            "INSERT INTO pm_quotes(ts_ms,server_ts_ms,match_id,event_id,outcome,bid,ask,last,bid_size,ask_size,bid_depth,ask_depth) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+            "INSERT INTO pm_quotes(ts_ms,server_ts_ms,match_id,event_id,outcome,bid,ask,last,bid_size,ask_size,bid_depth,ask_depth,own,x_bid,x_ask,x_bid_size,x_ask_size,x_bid_depth,x_ask_depth) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)",
         )?;
         let mut ins_sister = tx.prepare_cached(
             "INSERT INTO pm_sister_quotes(ts_ms,server_ts_ms,match_id,event_id,kind,line,outcome,token,bid,ask,bid_size,ask_size) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
@@ -435,8 +441,10 @@ fn flush(c: &mut Connection, buf: &mut Vec<Write>) -> Result<()> {
         )?;
         for w in buf.drain(..) {
             match w {
-                Write::PmQuote { ts_ms, server_ts_ms, match_id, event_id, outcome, bid, ask, last, depth: d } => {
-                    ins_pm.execute(params![ts_ms, server_ts_ms, match_id, event_id, outcome.as_str(), bid, ask, last, d.bid_size, d.ask_size, d.bid_depth, d.ask_depth])?;
+                Write::PmQuote { ts_ms, server_ts_ms, match_id, event_id, outcome, bid, ask, last, depth: d, own } => {
+                    let x = own.unwrap_or_default();
+                    ins_pm.execute(params![ts_ms, server_ts_ms, match_id, event_id, outcome.as_str(), bid, ask, last, d.bid_size, d.ask_size, d.bid_depth, d.ask_depth,
+                        own.map(|_| 1i64), own.and(x.bid), own.and(x.ask), own.and(x.depth.bid_size), own.and(x.depth.ask_size), own.and(x.depth.bid_depth), own.and(x.depth.ask_depth)])?;
                 }
                 Write::PmSister { ts_ms, server_ts_ms, match_id, event_id, kind, line, outcome, token, bid, ask, depth: d } => {
                     ins_sister.execute(params![ts_ms, server_ts_ms, match_id, event_id, kind, line, outcome, token, bid, ask, d.bid_size, d.ask_size])?;

@@ -1654,7 +1654,13 @@ async fn maker_get() -> Response {
 
 /// The bot's wanted set of resting orders; the reply has the orders now resting and the new fills.
 async fn maker_sync(State(app): S, Json(b): Json<Value>) -> Response {
-    Json(crate::maker::sync(&app, &b).await).into_response()
+    // 27 Nov 2026: in a task of its own, so a bot that stops waiting (its 4 s timeout) can never cut the keeper off between a
+    // venue call and the bookkeeping after it (it left two orders without an id in the table, read and cancelled twice a second)
+    let app2 = app.clone();
+    match tokio::spawn(async move { crate::maker::sync(&app2, &b).await }).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, format!("the keeper's sync task failed: {e}")),
+    }
 }
 
 /// Limits of the resting-order keeper (only the fields given).

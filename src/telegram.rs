@@ -374,20 +374,20 @@ async fn bot_loop(app: Arc<App>) {
         tokio::time::sleep(Duration::from_secs(20)).await;
         tick += 1;
         // Keep the whole-dataset replay fresh for /projected (cached; cheap when nothing changed).
-        if tick % 15 == 1 {
+        if tick % 15 == 1 && !crate::snipe::lean(&app) {
             let _ = crate::bots::sim(&app, "snipe-wf");
         }
         let c = cfg();
         // The command menu in Telegram (once per token).
         if !c.token.is_empty() && menu_set != c.token {
-            let menu: [(&str, &str); 39] = [
+            let menu: [(&str, &str); 41] = [
                 ("status", "Both wallets and whether it is trading"), ("now", "Update right now"), ("open", "Open trades"), ("today", "Today's results"),
                 ("real", "The real wallet"), ("paper", "The paper wallet"), ("account", "Cash on the Polymarket account"),
                 ("trades", "Last 10 closed trades"), ("last", "The last trade"), ("chart", "Chart of the last trade"), ("best", "Best trades"), ("worst", "Worst trades"),
                 ("week", "Last 7 days, day by day"), ("stats", "Win rate, average win and loss"), ("sports", "Results by sport"), ("trial", "Paper trial of sports not on real money"),
                 ("run", "The real run"), ("safety", "Where the run stands against each safety stop"), ("twins", "Real trades against their paper twins"),
                 ("compare", "Live trades against the replay"), ("runstatus", "The real run: time left, result, controls"), ("extend", "Keep the run going longer: /extend 4"), ("until", "Set when the run ends: /until 22:00"), ("runs", "Earlier real runs"),
-                ("realon", "Start real money (asks you to confirm)"), ("stoprun", "End the real run now"), ("realoff", "Real money off"),
+                ("realon", "Real money on: /realon = one-trade test, /realon 4 = 4 h run, /realon schedule 21:00 6 = a 6 h run from 21:00 (asks you to confirm)"), ("stoprun", "End the snipe real run now"), ("realoff", "Real money off, the bot back on paper"), ("realreport", "The real test against its paper copy"), ("positions", "Open real positions now"),
                 ("rules", "When it buys and sells"), ("settings", "Wallets, stakes, hours"), ("signals", "What it checked today and why it passed"), ("hours", "Trading hours"),
                 ("replay", "The replay of this setup"), ("projected", "What money turns into: /projected 24h"), ("balance", "Real balance chart"), ("balancepaper", "Paper balance chart"),
                 ("health", "Feeds, prices, replay"), ("kill", "Emergency: stop opening trades"), ("unkill", "Resume trading"), ("help", "Every command"),
@@ -1034,6 +1034,7 @@ pub fn spawn(app: Arc<App>) {
     tokio::spawn(bot_loop(app.clone()));
     tokio::spawn(updates_loop(app.clone()));
     tokio::spawn(odds_loop(app.clone()));
+    tokio::spawn(sched_restore(app.clone()));
     tokio::spawn(scan_loop(app));
 }
 
@@ -1134,7 +1135,7 @@ fn status_text(c: &TgCfg) -> String {
     )
 }
 
-async fn on_message(app: &App, http: &reqwest::Client, m: &Value) -> Result<()> {
+async fn on_message(app: &Arc<App>, http: &reqwest::Client, m: &Value) -> Result<()> {
     let Some(chat) = m["chat"]["id"].as_i64() else { return Ok(()) };
     let text = m["text"].as_str().unwrap_or("").trim().to_string();
     let user = m["from"]["username"].as_str().unwrap_or("").to_string();
@@ -1201,20 +1202,24 @@ async fn on_message(app: &App, http: &reqwest::Client, m: &Value) -> Result<()> 
         };
     }
     let msg = match cmd.as_str() {
-        "/extend" => extend(app, &arg),
-        "/until" => until(app, &arg),
-        "/realon" => realon(app, &arg).await,
+        "/extend" => match maker_run_end(app, &arg, true).await {
+            Some(s) => s,
+            None => extend(app, &arg),
+        },
+        "/until" => match maker_run_end(app, &arg, false).await {
+            Some(s) => s,
+            None => until(app, &arg),
+        },
+        "/realon" => maker_realon(app, &arg, m["date"].as_i64().unwrap_or(0) * 1000).await,
+        "/realreport" => maker_report(app, false).await,
+        "/positions" => maker_report(app, true).await,
+        "/sellall" => maker_sellall(app, m["date"].as_i64().unwrap_or(0) * 1000).await,
         "/stoprun" => match crate::bots::stop_run(app, "stopped from Telegram") {
             Ok(_) => "🏁 Real run stopped. Real money is off; open real positions are still sold. The summary follows.".into(),
             Err(_) => "No real run going.".into(),
         },
-        "/realoff" => {
-            let done = if crate::bots::settings().run.is_some() { crate::bots::stop_run(app, "stopped from Telegram").map(|_| ()) } else { crate::bots::set_real(app, crate::bots::SNIPE, false, "").map(|_| ()) };
-            match done {
-                Ok(()) => "📝 Real money is off. Open real positions are still sold; paper keeps trading.".into(),
-                Err(e) => format!("Could not: {}", esc(&format!("{e:#}"))),
-            }
-        }
+        "/realoff" => maker_realoff(app).await,
+        "/endrun" => maker_endrun(app, &arg).await,
         "/kill" => match crate::bots::update(app, &json!({"kill": true})) {
             Ok(_) => "🛑 <b>Kill switch on</b>
 No new trades, paper or real. Open ones are still sold. /unkill resumes.".into(),
@@ -1240,11 +1245,632 @@ No new trades, paper or real. Open ones are still sold. /unkill resumes.".into()
 }
 
 
+// ---------------------------------------------------------------- the resting-orders bot's real test
+// 26 Nov 2026 (owner, away from the Mac: "update the /realon command to work on this new bot code").
+// /realon and /realoff now switch the F REAL TEST of tools/maker (the folder maker_freal next to the
+// database). Real money stays the owner's act: only the linked chat reaches these, "/realon yes" must
+// follow /realon within 2 minutes, and every step that fails leaves Real off.
+
+/// A /realon waiting for its "/realon yes": (sent, hours of a timed run, the booked start of a scheduled one).
+static MAKER_REALON: LazyLock<Mutex<Option<(Ms, Option<i64>, Option<Ms>)>>> = LazyLock::new(Default::default);
+
+// A TIMED run (26 Nov 2026, owner: "Can we run real mode without limits for 4 hours?"): "/realon 4" then "/realon yes".
+// No cap on the number of trades, one order per game like paper (up to RUN_LIVE_ORDERS resting), the run's budget and
+// loss stop below, and Real off by itself after the hours given. /realoff (or the end of the run) puts back the
+// one-trade TEST limits, so a plain /realon is a one-trade test again.
+// The owner (26 Nov 2026): "with the limits paper has, so they are identical, without stopping unless something is wrong".
+// Paper has no cap on trades and no limit on orders resting: 30 never binds. The keeper's money cap sits above the bot's
+// own ~$40 wallet, so the wallet binds as it does on paper. The loss stop stays as the "something is wrong" switch.
+const RUN_LIVE_ORDERS: f64 = 30.0;
+/// 28 Nov 2026 owner: "Use the entire wallet": a run may put the whole account at risk (its worth when /realon is sent, never
+/// under RUN_OPEN_USD).
+fn run_open_usd(keeper: &Value) -> f64 {
+    keeper["account"]["worth_now"].as_f64().map(f64::floor).filter(|w| w.is_finite() && *w > 0.0).unwrap_or(RUN_OPEN_USD).max(RUN_OPEN_USD)
+}
+const RUN_OPEN_USD: f64 = 110.0; // 27 Nov 2026 owner: "We can try doubling the shares": 10.2-share orders, wallets 100, the cap $10 above (was 55 for $50)
+const RUN_LOSS_USD: f64 = 40.0; // 28 Nov 2026 owner: "Use the entire wallet and stop at -40" (was 20)
+const TEST_LIVE_ORDERS: f64 = 1.0;
+
+// The timed run's end, (armed_ms, ends_ms) (26 Nov 2026: the owner sent "/until 06:00" during a 4 h run and was told no run
+// was going: /until and /extend only knew the snipe bot's runs). /until and /extend now move ends_ms; the run's own timer
+// re-reads it every 30 s, so the end moves later or sooner without a restart. Cleared by /realoff and by the end itself.
+static MAKER_RUN: LazyLock<Mutex<Option<(Ms, Ms)>>> = LazyLock::new(Default::default);
+
+/// The new end of a timed real run: "/until 06:00" (the next 06:00) or "/extend 4" (4 hours after the current end).
+/// More than a minute from now and at most 24 hours from now. Err: the reply that explains.
+fn run_new_end(arg: &str, extend: bool, end: Ms, now: Ms) -> std::result::Result<Ms, String> {
+    let t = if extend {
+        let h = arg.trim().trim_end_matches(|c: char| c.is_ascii_alphabetic()).trim();
+        match h.parse::<i64>() {
+            Ok(h) if (1..=24).contains(&h) => end + h * 3_600_000,
+            _ => return Err("Use /extend 4 (1 to 24 hours).".into()),
+        }
+    } else {
+        clock_ms(arg, now).ok_or_else(|| "Use /until 06:00 (a time of day, in the time zone of these messages).".to_string())?
+    };
+    if t - now < 60_000 {
+        return Err("That is less than a minute away: /realoff stops the run now.".into());
+    }
+    if t - now > 24 * 3_600_000 {
+        return Err("At most 24 hours from now.".into());
+    }
+    Ok(t)
+}
+
+/// /until and /extend for the timed real run of the F real test. None: no such run going (the snipe run's commands answer).
+async fn maker_run_end(app: &Arc<App>, arg: &str, extend: bool) -> Option<String> {
+    let (a0, end) = (*MAKER_RUN.lock())?;
+    let v = crate::maker::view().await;
+    if v["real"].as_bool() != Some(true) || v["armed_ms"].as_i64() != Some(a0) {
+        return None;
+    }
+    let now = now_ms();
+    if arg.trim().is_empty() {
+        return Some(format!("⏱ The real run ends at {}, in {}.\n\n/until 06:00 sets the time it ends · /extend 4 adds hours · /realoff stops it now", hhmm(end), span(end - now)));
+    }
+    let t = match run_new_end(arg, extend, end, now) {
+        Ok(t) => t,
+        Err(e) => return Some(e),
+    };
+    *MAKER_RUN.lock() = Some((a0, t));
+    let dir = maker_bot_dir(app);
+    let _ = std::fs::write(dir.join("run.json"), json!({"armed_ms": a0, "ends_ms": t, "hours": (t - a0) as f64 / 3_600_000.0}).to_string());
+    crate::bots::event(format!("maker: the real run now ends at {} (set from Telegram)", hhmm(t)));
+    Some(format!(
+        "⏱ <b>The real run now ends at {}</b>, in {} ({} than before).\nSame limits; Real off by itself then. /realoff stops it sooner.",
+        hhmm(t),
+        span(t - now),
+        if t >= end { format!("{} later", span(t - end)) } else { format!("{} sooner", span(end - t)) }
+    ))
+}
+
+/// Settings in the bot's config.json, every other setting kept.
+fn set_bot_keys(dir: &Path, kv: &[(&str, Value)]) -> Result<()> {
+    let mut v = read_bot_cfg(dir)?;
+    for (k, x) in kv {
+        v[*k] = x.clone();
+    }
+    let (p, tmp) = (dir.join("config.json"), dir.join("config.json.tmp"));
+    std::fs::write(&tmp, serde_json::to_string_pretty(&v)? + "\n")?;
+    std::fs::rename(&tmp, &p)?;
+    Ok(())
+}
+
+/// Back to the one-trade test: the bot's cap 1 and one order resting at once.
+fn test_limits_back(app: &App, dir: &Path) -> Result<()> {
+    set_bot_keys(dir, &[("real_max_entries", json!(1))])?;
+    crate::maker::update(app, &json!({"max_live_orders": TEST_LIVE_ORDERS}))?;
+    Ok(())
+}
+
+/// A /realon counts only when Telegram stamped it within the last 2 minutes. At a start the reader is
+/// handed every message still waiting (up to a day old): an old "/realon" + "/realon yes" must never
+/// switch real money on.
+fn realon_fresh(sent_ms: i64, now: i64) -> bool {
+    sent_ms > 0 && now - sent_ms <= 120_000 && sent_ms <= now + 60_000
+}
+
+fn maker_bot_dir(app: &App) -> PathBuf {
+    app.db_path.parent().map(|p| p.join("maker_freal")).unwrap_or_else(|| PathBuf::from("maker_freal"))
+}
+
+fn read_bot_cfg(dir: &Path) -> Result<Value> {
+    let p = dir.join("config.json");
+    Ok(serde_json::from_str(&std::fs::read_to_string(&p).with_context(|| format!("reading {}", p.display()))?)?)
+}
+
+/// "mode" in the bot's config.json ("paper" or "real"), every other setting kept.
+fn set_bot_mode(dir: &Path, mode: &str) -> Result<()> {
+    anyhow::ensure!(mode == "paper" || mode == "real", "mode must be paper or real");
+    let mut v = read_bot_cfg(dir)?;
+    v["mode"] = json!(mode);
+    let (p, tmp) = (dir.join("config.json"), dir.join("config.json.tmp"));
+    std::fs::write(&tmp, serde_json::to_string_pretty(&v)? + "\n")?;
+    std::fs::rename(&tmp, &p)?;
+    Ok(())
+}
+
+/// The bots' service restarts and reads its configs again (launchd: com.swifteye.makerbots).
+fn restart_bots(app: &App) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let uid = std::fs::metadata(&app.db_path)?.uid();
+    let out = std::process::Command::new("/bin/launchctl").args(["kickstart", "-k", &format!("gui/{uid}/com.swifteye.makerbots")]).output()?;
+    anyhow::ensure!(out.status.success(), "launchctl: {}", String::from_utf8_lossy(&out.stderr).trim());
+    Ok(())
+}
+
+/// The bot's order size and settings for the /realon messages.
+fn realon_cfg(dir: &Path) -> Result<(f64, i64, f64)> {
+    let cfg = read_bot_cfg(dir)?;
+    // 28 Nov 2026 (MK1): every entry is above the doubling line, so an order is base_shares x strong_mult
+    let shares = (cfg["base_shares"].as_f64().unwrap_or(0.0) * cfg["strong_mult"].as_f64().unwrap_or(1.0).max(1.0) * 100.0).round() / 100.0;
+    Ok((shares, cfg["real_max_entries"].as_i64().unwrap_or(0), cfg["min_call_c"].as_f64().unwrap_or(0.0)))
+}
+
+/// The run's budget: the account's worth now (never under RUN_OPEN_USD).
+async fn realon_budget(app: &Arc<App>) -> f64 {
+    let keeper = crate::maker::view().await;
+    match keeper["account"]["worth_now"].as_f64() {
+        Some(_) => run_open_usd(&keeper),
+        None => run_open_usd(&json!({"account": {"worth_now": crate::maker::account_worth(app).await}})),     // Real off: worth not being read
+    }
+}
+
+// 28 Nov 2026 (owner: "Add a command to /realon schedule (time) to start at a certain time"). "/realon schedule 21:00 6" then
+// "/realon yes" (within 2 minutes, as ever) books a timed run of 6 hours that starts by itself at the next 21:00: at that moment
+// exactly what "/realon 6" + "/realon yes" does (the run's limits, the test order, Real on, the bot in real mode, the end timer),
+// and the outcome is sent to this chat. "/realon schedule" shows it, "/realon schedule cancel" drops it. One schedule at a time.
+// Kept in maker_freal/realon_schedule.json, so a collector restart keeps it; a start missed while the collector was down is
+// dropped and said so (never started late).
+static MAKER_SCHED: LazyLock<Mutex<Option<(Ms, i64)>>> = LazyLock::new(Default::default);
+
+fn sched_file(app: &App) -> PathBuf {
+    maker_bot_dir(app).join("realon_schedule.json")
+}
+
+fn sched_set(app: &App, v: Option<(Ms, i64)>) {
+    *MAKER_SCHED.lock() = v;
+    let p = sched_file(app);
+    match v {
+        Some((t, h)) => {
+            let _ = std::fs::write(&p, json!({"start_ms": t, "hours": h}).to_string());
+        }
+        None => {
+            let _ = std::fs::remove_file(&p);
+        }
+    }
+}
+
+/// "21:00 6" -> (the next 21:00, 6 hours). Err: the reply that explains.
+fn sched_parse(rest: &str, now: Ms) -> std::result::Result<(Ms, i64), String> {
+    let use_ = "Use /realon schedule 21:00 6 (the time it starts, then the hours it runs, 1-12).";
+    let mut it = rest.split_whitespace();
+    let (Some(t), Some(h), None) = (it.next(), it.next(), it.next()) else { return Err(use_.into()) };
+    let start = clock_ms(t, now).ok_or_else(|| use_.to_string())?;
+    let h = h.trim_end_matches(|c: char| c == 'h').parse::<i64>().ok().filter(|h| (1..=12).contains(h)).ok_or_else(|| use_.to_string())?;
+    if start - now < 60_000 {
+        return Err("That is less than a minute away: use /realon 6 to start now.".into());
+    }
+    Ok((start, h))
+}
+
+/// Waits for the booked start and makes it (only this booking: a cancelled or replaced one does nothing).
+fn sched_spawn(app: &Arc<App>, start: Ms, h: i64) {
+    let app = app.clone();
+    tokio::spawn(async move {
+        loop {
+            if *MAKER_SCHED.lock() != Some((start, h)) {
+                return;
+            }
+            let left = start - now_ms();
+            if left <= 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(left.min(30_000) as u64)).await;
+        }
+        if *MAKER_SCHED.lock() != Some((start, h)) {
+            return;
+        }
+        sched_set(&app, None);
+        let v = crate::maker::view().await;
+        let msg = if v["real"].as_bool() == Some(true) {
+            "Real money was already on: nothing new started (the run going on keeps its own end).".to_string()
+        } else if crate::bots::settings().kill {
+            "The kill switch is on: nothing started.".to_string()
+        } else {
+            maker_start(&app, Some(h)).await
+        };
+        crate::bots::event(format!("maker: the scheduled real start of {} ran: {}", hhmm(start), msg.lines().next().unwrap_or("")));
+        let _ = send("bot", &format!("⏰ <b>Scheduled start, {}</b>\n{msg}", hhmm(start))).await;
+    });
+}
+
+/// At the collector's start: a booked start comes back (its timer runs again); one missed while the collector was down is
+/// dropped and the chat told.
+async fn sched_restore(app: Arc<App>) {
+    let Ok(t) = std::fs::read_to_string(sched_file(&app)) else { return };
+    let v: Value = serde_json::from_str(&t).unwrap_or_default();
+    let (Some(start), Some(h)) = (v["start_ms"].as_i64(), v["hours"].as_i64()) else {
+        sched_set(&app, None);
+        return;
+    };
+    if start > now_ms() + 5_000 {
+        *MAKER_SCHED.lock() = Some((start, h));
+        sched_spawn(&app, start, h);
+        crate::bots::event(format!("maker: the scheduled real start at {} ({h} h) is still booked", hhmm(start)));
+    } else {
+        sched_set(&app, None);
+        let _ = send("bot", &format!("⏰ The real start booked for {} was missed while the collector was restarting: nothing started. /realon schedule books it again.", hhmm(start))).await;
+    }
+}
+
+/// What "/realon yes" does, also at a booked start: the run's limits (a timed run), the test order, Real on, the bot in real
+/// mode, the end timer. Every step that fails leaves Real off. The reply for the chat.
+async fn maker_start(app: &Arc<App>, hours: Option<i64>) -> String {
+    let dir = maker_bot_dir(app);
+    // 28 Nov 2026 (run 14 armed at 20:45 entered nothing for 40 min): a wind-down request left by an earlier run (/endrun, then
+    // /realoff before the bot finished) must not wind down the new run: cleared at every start.
+    clear_wind_down(&dir);
+    let (shares, cap, _line) = match realon_cfg(&dir) {
+        Ok(x) => x,
+        Err(e) => return format!("Not started: {}", esc(&format!("{e:#}"))),
+    };
+    let lim = crate::maker::limits();
+    let run_open = realon_budget(app).await;
+    if let Some(h) = hours {
+        // 0. the run's limits: no cap on trades, one order per game, the run's budget and loss stop
+        let lim_edit = json!({"max_live_orders": RUN_LIVE_ORDERS, "max_open_usd": run_open, "max_loss_usd": RUN_LOSS_USD});
+        if let Err(e) = crate::maker::update(app, &lim_edit).and_then(|_| set_bot_keys(&dir, &[("real_max_entries", json!(0))])) {
+            let _ = test_limits_back(app, &dir);
+            return format!("Not started: the {h} h limits could not be set: {}\nReal money stays OFF.", esc(&format!("{e:#}")));
+        }
+    }
+    // 1. the test order: one small post-only buy 10c under the best bid, read back, cancelled
+    let test = match crate::maker::test(app, None).await {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = test_limits_back(app, &dir);
+            return format!("Not started: the test order could not be made: {}\nReal money stays OFF.", esc(&format!("{e:#}")));
+        }
+    };
+    if test["ok"] != json!(true) {
+        let _ = test_limits_back(app, &dir);
+        let w = test["warning"].as_str().unwrap_or("");
+        return format!("Not started: the test order did not go as expected. Real money stays OFF.\n{}\n<pre>{}</pre>", esc(w), esc(&test.to_string().chars().take(2500).collect::<String>()));
+    }
+    // 2. Real on in the collector's order keeper
+    if let Err(e) = crate::maker::set_real(app, true, "REAL MONEY").await {
+        let _ = test_limits_back(app, &dir);
+        return format!("Test order OK, but Real could not be switched on: {}\nReal money stays OFF.", esc(&format!("{e:#}")));
+    }
+    // 3. the bot in real mode, restarted (it refuses to start in real mode while Real is off)
+    if let Err(e) = set_bot_mode(&dir, "real").and_then(|_| restart_bots(app)) {
+        let _ = crate::maker::set_real(app, false, "").await;
+        let _ = set_bot_mode(&dir, "paper");
+        let _ = test_limits_back(app, &dir);
+        let _ = restart_bots(app);
+        return format!("Could not switch the bot to real: {}\nReal money switched OFF again, the bot back on paper.", esc(&format!("{e:#}")));
+    }
+    crate::bots::event("maker: real money switched ON from Telegram: test order OK, bot restarted in real mode");
+    let now = now_ms();
+    if let Some(h) = hours {
+        // 4. the end of the run: Real off by itself after h hours (only this run: a later arming is left alone)
+        let armed = crate::maker::view().await["armed_ms"].as_i64();
+        if let Some(a0) = armed {
+            *MAKER_RUN.lock() = Some((a0, a0 + h * 3_600_000));
+            // for the Telegram reporter's run status (tools/maker/telegram_notify.py: "... left")
+            let _ = std::fs::write(dir.join("run.json"), json!({"armed_ms": a0, "ends_ms": a0 + h * 3_600_000, "hours": h}).to_string());
+        }
+        let app2 = app.clone();
+        tokio::spawn(async move {
+            // The end is re-read every 30 s: /until and /extend move it (only this run's: a later arming has its own).
+            loop {
+                let end = match *MAKER_RUN.lock() {
+                    Some((a, e)) if Some(a) == armed => e,
+                    _ => return,
+                };
+                let left = end - now_ms();
+                if left <= 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(left.min(30_000) as u64)).await;
+            }
+            let v = crate::maker::view().await;
+            if v["real"].as_bool() == Some(true) && v["armed_ms"].as_i64() == armed {
+                let _ = maker_realoff(&app2).await;
+                crate::bots::event("maker: the timed real run ended by itself");
+            }
+        });
+        return format!(
+            "💵 <b>Real money is ON for {h} hours</b> (until {}).\nTest order: placed in {} ms, cancelled in {} ms.\nSame limits as the paper copy: no cap on trades, up to {} orders resting, {} shares an order · {} at risk at most · Real off by itself at -{} or at the end.\n\n/realreport · /realoff stops it now",
+            hhmm(now + h * 3_600_000), test["placed"]["latency_ms"], test["cancel"]["latency_ms"], RUN_LIVE_ORDERS, shares, dollars(run_open), dollars(RUN_LOSS_USD)
+        );
+    }
+    format!(
+        "💵 <b>Real money is ON</b> for the F real test.\nTest order: placed in {} ms, read back, cancelled in {} ms.\nThe bot restarts in real mode now: {} shares an order, at most {} entry order(s) filled, then only its exit.\nReal goes off by itself at -{}.\n\n/realreport shows the orders against the paper copy\n/realoff stops real money\n/kill stops everything",
+        test["placed"]["latency_ms"], test["cancel"]["latency_ms"], shares, cap, dollars(lim.max_loss_usd)
+    )
+}
+
+async fn maker_realon(app: &Arc<App>, arg: &str, sent_ms: i64) -> String {
+    let a = arg.trim().to_lowercase();
+    let now = now_ms();
+    if !realon_fresh(sent_ms, now) {
+        return format!("Ignored: that /realon{} was sent {} min ago, while nothing was reading this chat. Send /realon again.", if a.is_empty() { String::new() } else { format!(" {}", esc(&a)) }, (now - sent_ms).max(0) / 60_000);
+    }
+    let dir = maker_bot_dir(app);
+    let (shares, cap, line) = match realon_cfg(&dir) {
+        Ok(x) => x,
+        Err(e) => return format!("Not started: {}", esc(&format!("{e:#}"))),
+    };
+    let lim = crate::maker::limits();
+    // the schedule: shown, dropped or booked (booking asks for /realon yes, as every start does)
+    if let Some(rest) = a.strip_prefix("schedule").or_else(|| a.strip_prefix("at ")) {
+        let rest = rest.trim();
+        let booked = *MAKER_SCHED.lock();
+        if rest.is_empty() {
+            return match booked {
+                Some((t, h)) => format!("⏰ Real money is booked to start at {} for {h} hours (in {}).\n/realon schedule cancel drops it.", hhmm(t), span(t - now)),
+                None => "No start is booked. /realon schedule 21:00 6 books one (the time it starts, then the hours, 1-12).".into(),
+            };
+        }
+        if rest == "cancel" || rest == "off" {
+            return match booked {
+                Some((t, _)) => {
+                    sched_set(app, None);
+                    crate::bots::event(format!("maker: the scheduled real start at {} was cancelled from Telegram", hhmm(t)));
+                    format!("⏰ The start booked for {} is cancelled. Nothing will start by itself.", hhmm(t))
+                }
+                None => "No start was booked.".into(),
+            };
+        }
+        let (start, h) = match sched_parse(rest, now) {
+            Ok(x) => x,
+            Err(e) => return e,
+        };
+        *MAKER_REALON.lock() = Some((sent_ms, Some(h), Some(start)));
+        let run_open = realon_budget(app).await;
+        return format!(
+            "⏰ <b>Book REAL money to start at {} for {h} hours?</b> (in {}, until {})\n\nAt {}: a test order first (if anything is off, nothing starts), then Real on and the bot in real mode, exactly as /realon {h}. The outcome is sent here.\nLimits then: no cap on trades, up to {} orders resting · F's rules (call above {line}c) · {shares} shares an order · the account's worth then at risk at most (about {} now) · Real off by itself at -{} or at the end.{}\n\nSend <b>/realon yes</b> within 2 minutes to book it.\n/realon schedule cancel drops it later.",
+            hhmm(start), span(start - now), hhmm(start + h * 3_600_000), hhmm(start), RUN_LIVE_ORDERS, dollars(run_open), dollars(RUN_LOSS_USD),
+            match booked { Some((t, bh)) => format!("\nIt replaces the start booked for {} ({bh} h).", hhmm(t)), None => String::new() }
+        );
+    }
+    if a == "yes" {
+        let Some((t, hours, at)) = MAKER_REALON.lock().take() else { return "Send /realon first: it shows what will start.".into() };
+        if sent_ms - t > 120_000 || sent_ms < t {
+            return "That took more than 2 minutes. Send /realon again.".into();
+        }
+        if let (Some(start), Some(h)) = (at, hours) {
+            if start - now_ms() < 30_000 {
+                return "That start is less than a minute away now: use /realon 6 to start at once.".into();
+            }
+            sched_set(app, Some((start, h)));
+            sched_spawn(app, start, h);
+            crate::bots::event(format!("maker: real money booked from Telegram to start at {} for {h} h", hhmm(start)));
+            return format!("⏰ <b>Booked:</b> real money starts by itself at {} for {h} hours (until {}), after a test order. The outcome is sent here.\n/realon schedule shows it · /realon schedule cancel drops it.", hhmm(start), hhmm(start + h * 3_600_000));
+        }
+        let keeper = crate::maker::view().await;
+        if keeper["real"].as_bool() == Some(true) {
+            return "Real money is already on. /realoff stops it.".into();
+        }
+        if crate::bots::settings().kill {
+            return "The kill switch is on. /unkill first.".into();
+        }
+        return maker_start(app, hours).await;
+    }
+    let keeper = crate::maker::view().await;
+    if keeper["real"].as_bool() == Some(true) {
+        return "Real money is already on. /realoff stops it. (/realon schedule 08:00 6 books a later start.)".into();
+    }
+    if crate::bots::settings().kill {
+        return "The kill switch is on. /unkill first.".into();
+    }
+    let run_open = realon_budget(app).await;
+    let hours = if a.is_empty() { None } else { a.trim_end_matches(|c: char| c == 'h' || c.is_whitespace()).parse::<i64>().ok().filter(|h| (1..=12).contains(h)) };
+    if !a.is_empty() && hours.is_none() {
+        return "Send /realon (a one-trade test), /realon 4 (a 4-hour run, 1-12 hours) or /realon schedule 21:00 6 (a 6-hour run from 21:00), then /realon yes.".into();
+    }
+    *MAKER_REALON.lock() = Some((sent_ms, hours, None));
+    if let Some(h) = hours {
+        return format!(
+            "⚠️ <b>Switch REAL money on for {h} hours?</b>\n\n1. A test order first (one small buy 10c under the best bid, read back, cancelled). If anything is off, nothing starts.\n2. Then Real on, the bot in real mode, until {} (Real off by itself then).\n\nThe same limits as the paper copy: no cap on trades, an order in every game that qualifies (up to {} resting) · F's rules (call above {line}c) · {shares} shares an order · {} at risk at most · Real off by itself at -{}.\n\nSend <b>/realon yes</b> within 2 minutes to start.\n/realoff stops it at any time.",
+            hhmm(now + h * 3_600_000), RUN_LIVE_ORDERS, dollars(run_open), dollars(RUN_LOSS_USD)
+        );
+    }
+    format!(
+        "⚠️ <b>Switch REAL money on for the F real test?</b>\n\n1. A test order first: one small buy 10c under the best bid, read back and cancelled (it fills only if the price drops 10c within a second). If anything is off, nothing starts.\n2. Then Real on, and the bot restarts in real mode.\n\nThe bot: F's rules (entries only where the model's call is above {line}c), {shares} shares an order, at most {cap} entry order(s) filled, then only its exit.\nLimits: {} shares an order, {} order(s) resting at once, {} at risk, Real off by itself at -{}.\n\nSend <b>/realon yes</b> within 2 minutes to start.\n/realoff stops it at any time.",
+        lim.max_order_shares, lim.max_live_orders, dollars(lim.max_open_usd), dollars(lim.max_loss_usd)
+    )
+}
+
+/// /sellall (26 Nov 2026, the owner: "you have to do it through the bot. /sellall command then, do it FAST"): sells EVERY open
+/// position of the Polymarket account at once, each into the bids down to 3c under its best bid, fill-and-kill (what does not
+/// fill stays held and is reported). Real money is switched off first so no bot buys again. The owner's own act from the linked
+/// chat; a message older than 2 minutes is ignored (as /realon). Under $1 a position cannot be sold (Polymarket's minimum).
+async fn maker_sellall(app: &Arc<App>, sent_ms: i64) -> String {
+    let now = now_ms();
+    if !realon_fresh(sent_ms, now) {
+        return format!("Ignored: that /sellall was sent {} min ago. Send /sellall again.", (now - sent_ms).max(0) / 60_000);
+    }
+    let _ = crate::maker::set_real(app, false, "").await;
+    let c = crate::pmacct::load(&app.db_path);
+    let http = crate::books::http_client();
+    let w = c.wallet.trim().to_lowercase();
+    let rows: Vec<Value> = match http.get(format!("https://data-api.polymarket.com/v2/positions?user={w}")).send().await {
+        Ok(r) => match r.json::<Value>().await {
+            Ok(v) => v["data"].as_array().cloned().or_else(|| v.as_array().cloned()).unwrap_or_default(),
+            Err(e) => return format!("Real money is off. Could not read the account's positions: {}", esc(&format!("{e:#}"))),
+        },
+        Err(e) => return format!("Real money is off. Could not read the account's positions: {}", esc(&format!("{e:#}"))),
+    };
+    let mut lines = Vec::new();
+    let mut got = 0.0;
+    for r in rows.iter().filter(|r| r["status"].as_str().unwrap_or("").eq_ignore_ascii_case("OPEN") && r["redeemable"].as_bool() != Some(true)) {
+        let token = r["token_id"].as_str().map(str::to_string).or_else(|| r["asset"].as_str().map(str::to_string)).unwrap_or_default();
+        let sh = crate::books::num(&r["current_size"]).or_else(|| crate::books::num(&r["size"])).unwrap_or(0.0);
+        let name = format!("{} ({})", r["outcome"].as_str().unwrap_or("?"), r["event_title"].as_str().or(r["title"].as_str()).unwrap_or("?").chars().take(34).collect::<String>());
+        if token.is_empty() || sh < 0.01 {
+            continue;
+        }
+        let book: Value = match http.get(format!("https://clob.polymarket.com/book?token_id={token}")).send().await {
+            Ok(r) => r.json().await.unwrap_or(Value::Null),
+            Err(_) => Value::Null,
+        };
+        let bid = book["bids"].as_array().map(|b| b.iter().filter_map(|x| crate::books::num(&x["price"])).fold(0.0_f64, f64::max)).unwrap_or(0.0);
+        if bid < 0.01 {
+            lines.push(format!("• {}: {sh:.2} sh, nobody bidding: kept", esc(&name)));
+            continue;
+        }
+        if sh * bid < 1.0 {
+            lines.push(format!("• {}: {sh:.2} sh at {:.0}c is under $1: kept (Polymarket's minimum)", esc(&name), bid * 100.0));
+            continue;
+        }
+        let floor = ((bid - 0.03).max(0.01) * 100.0).floor() / 100.0;
+        match crate::exec::pm_order(&http, &c, &token, false, floor, sh, false).await {
+            Ok(f) if f.filled > 0.0 => {
+                got += f.filled * f.avg;
+                lines.push(format!("• {}: SOLD {:.2} of {sh:.2} @ {:.1}c", esc(&name), f.filled, f.avg * 100.0));
+            }
+            Ok(_) => lines.push(format!("• {}: {sh:.2} sh, no buyer at {:.0}c or better: kept", esc(&name), floor * 100.0)),
+            Err(e) => lines.push(format!("• {}: {sh:.2} sh NOT sold: {}", esc(&name), esc(&format!("{e:#}").chars().take(140).collect::<String>()))),
+        }
+    }
+    crate::bots::event(format!("maker: /sellall from Telegram: {} position(s) looked at, about ${got:.2} received", lines.len()));
+    if lines.is_empty() {
+        return "🧯 Real money is off. No open position in the account.".into();
+    }
+    format!("🧯 <b>Sell all</b> · Real money is off.\n{}\nAbout ${got:.2} received.", lines.join("\n"))
+}
+
+/// 28 Nov 2026 (owner: "a command to smoothly end run"): /endrun asks the real bot to wind down (the WIND_DOWN file in its
+/// folder, read by tools/maker/paperbot.py within ~2 s): no new entries, every lot that is ahead offered at once, the rest on
+/// the usual rules, and Real switched off by the bot itself once nothing sellable is held. /endrun cancel takes it back.
+async fn maker_endrun(app: &Arc<App>, arg: &str) -> String {
+    let f = maker_bot_dir(app).join("WIND_DOWN");
+    if arg.trim().eq_ignore_ascii_case("cancel") {
+        return match std::fs::remove_file(&f) {
+            Ok(_) => "↩️ Wind-down taken back: the bot trades as usual again.".into(),
+            Err(_) => "No wind-down was asked for.".into(),
+        };
+    }
+    let v = crate::maker::view().await;
+    if !v["real"].as_bool().unwrap_or(false) {
+        return "Real money is off: there is no run to end.".into();
+    }
+    if let Err(e) = std::fs::write(&f, format!("asked from Telegram at {}\n", hhmm(now_ms()))) {
+        return format!("Could not ask for the wind-down: {}", esc(&format!("{e}")));
+    }
+    let held = v["positions"].as_object().map(|p| p.values().filter(|x| x["shares"].as_f64().unwrap_or(0.0) >= 0.05).count()).unwrap_or(0);
+    format!("🛬 <b>Ending the run smoothly</b>\nNo new entries from now. Positions ahead are sold at once; the others wait while the model expects them to recover, else the usual sale. Real money goes off by itself once nothing sellable is left ({held} position(s) open now).\n\n/endrun cancel takes it back · /realoff stops at once")
+}
+
+/// The bot's wind-down request (tools-local/endrun.sh, /endrun) is for the run going on now only: set aside at /realoff and at
+/// every start (28 Nov 2026).
+fn clear_wind_down(dir: &Path) {
+    let f = dir.join("WIND_DOWN");
+    if f.exists() {
+        let _ = std::fs::rename(&f, dir.join("WIND_DOWN.done"));
+        crate::bots::event("maker: an old wind-down request was set aside");
+    }
+}
+
+async fn maker_realoff(app: &Arc<App>) -> String {
+    *MAKER_RUN.lock() = None;
+    clear_wind_down(&maker_bot_dir(app));
+    let mut out = Vec::new();
+    match crate::maker::set_real(app, false, "").await {
+        Ok(_) => out.push("📝 Real money is off: every resting order pulled.".to_string()),
+        Err(e) => out.push(format!("Could not switch Real off: {}", esc(&format!("{e:#}")))),
+    }
+    let dir = maker_bot_dir(app);
+    let was_real = read_bot_cfg(&dir).map(|c| c["mode"] == json!("real")).unwrap_or(false);
+    if let Err(e) = test_limits_back(app, &dir) {
+        out.push(format!("The one-trade test limits could NOT be put back: {}", esc(&format!("{e:#}"))));
+    }
+    if was_real {
+        match set_bot_mode(&dir, "paper").and_then(|_| restart_bots(app)) {
+            Ok(()) => out.push("The F real test is back on paper (restarted). Shares it still holds wait for their result.".into()),
+            Err(e) => out.push(format!("The bot could NOT be put back on paper: {}", esc(&format!("{e:#}")))),
+        }
+    }
+    if let Some((t, h)) = *MAKER_SCHED.lock() {
+        out.push(format!("⏰ A start is still booked for {} ({h} h): /realon schedule cancel drops it.", hhmm(t)));
+    }
+    if crate::bots::settings().run.is_some() {
+        let _ = crate::bots::stop_run(app, "stopped from Telegram");
+        out.push("The snipe real run stopped too.".into());
+    } else if crate::bots::settings().snipe.c.real {
+        let _ = crate::bots::set_real(app, crate::bots::SNIPE, false, "");
+    }
+    out.join("\n")
+}
+
+/// tools/maker/real_report.py, as text (it reads files and the database, changes nothing).
+async fn maker_report(app: &Arc<App>, positions_only: bool) -> String {
+    let base = app.db_path.parent().map(Path::to_path_buf).unwrap_or_default();
+    let src = base.parent().map(|h| h.join("swifteye-src")).unwrap_or_default();
+    let (py, script) = (base.join("venv-lab/bin/python"), src.join("tools/maker/real_report.py"));
+    let mode = read_bot_cfg(&maker_bot_dir(app)).map(|c| c["mode"].as_str().unwrap_or("?").to_string()).unwrap_or_else(|_| "?".into());
+    let run = tokio::task::spawn_blocking(move || {
+        let mut c = std::process::Command::new(&py);
+        c.arg("-I").arg(&script).current_dir(&src);
+        if positions_only {
+            c.arg("--positions");                          // 26 Nov 2026 (owner: "Add a command to show active positions")
+        } else if mode != "real" {
+            c.arg("--paper");
+        }
+        c.output()
+    })
+    .await;
+    match run {
+        Ok(Ok(o)) => {
+            let text = String::from_utf8_lossy(if o.status.success() { &o.stdout } else { &o.stderr }).to_string();
+            let cut: String = text.chars().take(3500).collect();
+            format!("<pre>{}</pre>{}", esc(&cut), if text.chars().count() > 3500 { "\n(cut)" } else { "" })
+        }
+        Ok(Err(e)) => format!("Could not run the report: {}", esc(&e.to_string())),
+        Err(e) => format!("Could not run the report: {}", esc(&e.to_string())),
+    }
+}
+
+#[cfg(test)]
+mod maker_switch_tests {
+    use super::*;
+
+    #[test]
+    fn a_scheduled_start_is_read_strictly() {
+        // 28 Nov 2026: "/realon schedule 21:00 6" = the next 21:00, 6 hours; anything else is explained, never guessed
+        let now = clock_ms("12:00", 0).unwrap();                     // some day at 12:00 local
+        let (t, h) = sched_parse("21:00 6", now).unwrap();
+        assert_eq!((t - now, h), (9 * 3_600_000, 6), "later today");
+        let (t, _) = sched_parse("08:30 4h", now).unwrap();
+        assert_eq!(t - now, (20 * 60 + 30) * 60_000, "a time already past today is tomorrow's");
+        assert!(sched_parse("21:00", now).is_err(), "the hours are required");
+        assert!(sched_parse("21:00 13", now).is_err() && sched_parse("21:00 0", now).is_err(), "1 to 12 hours");
+        assert!(sched_parse("25:00 6", now).is_err() && sched_parse("soon 6", now).is_err() && sched_parse("21:00 6 7", now).is_err());
+        assert!(sched_parse("12:00 6", now + 30_000).is_ok(), "12:00 just passed: tomorrow's 12:00");
+        let n2 = clock_ms("20:59", 0).unwrap() + 30_000;               // 20:59:30
+        assert!(sched_parse("21:00 6", n2).is_err(), "less than a minute away: start it now instead");
+    }
+
+    #[test]
+    fn bot_mode_switch_keeps_every_other_setting() {
+        let d = std::env::temp_dir().join(format!("maker-mode-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("config.json"), "{\n \"mode\": \"paper\",\n \"base_shares\": 5,\n \"real_max_entries\": 1,\n \"late_cutoff_min\": {\"tennis\": 110}\n}\n").unwrap();
+        set_bot_mode(&d, "real").unwrap();
+        let v = read_bot_cfg(&d).unwrap();
+        assert_eq!(v["mode"], json!("real"));
+        assert_eq!(v["base_shares"], json!(5));
+        assert_eq!(v["real_max_entries"], json!(1));
+        assert_eq!(v["late_cutoff_min"]["tennis"], json!(110));
+        let keys: Vec<_> = v.as_object().unwrap().keys().cloned().collect();
+        assert_eq!(keys, ["mode", "base_shares", "real_max_entries", "late_cutoff_min"]);
+        set_bot_mode(&d, "paper").unwrap();
+        assert_eq!(read_bot_cfg(&d).unwrap()["mode"], json!("paper"));
+        // only a /realon sent in the last 2 minutes counts (old messages waiting at a start do not)
+        let now = 1_800_000_000_000;
+        assert!(realon_fresh(now - 30_000, now));
+        assert!(!realon_fresh(now - 180_000, now));
+        assert!(!realon_fresh(0, now));
+        assert!(set_bot_mode(&d, "REAL").is_err());
+        set_bot_keys(&d, &[("real_max_entries", json!(0))]).unwrap();
+        let v = read_bot_cfg(&d).unwrap();
+        assert_eq!(v["real_max_entries"], json!(0));
+        assert_eq!(v["mode"], json!("paper"));
+        assert_eq!(v["base_shares"], json!(5));
+        assert_eq!(read_bot_cfg(&d).unwrap()["mode"], json!("paper"));
+        std::fs::remove_dir_all(&d).ok();
+    }
+}
+
 /// Real money from Telegram, in two steps so one stray message cannot start it: /realon shows
 /// what would start; "/realon yes" within 2 minutes starts it. It starts a test run (the Bots
 /// page's real amount and real stake, a new real wallet, the run's safety stops), never a bigger
 /// amount than the settings hold. Only the linked chat reaches this, and it is not part of
 /// `preview`, so nothing but a Telegram message from that chat can start real money here.
+#[allow(dead_code)] // the snipe bot's /realon, kept for when the snipe bot runs again (26 Nov 2026: /realon is the maker test's)
 async fn realon(app: &App, arg: &str) -> String {
     let s = crate::bots::settings();
     let a = arg.trim().to_lowercase();
@@ -2319,7 +2945,7 @@ fn toggle(cmd: &str, arg: &str) -> Option<String> {
     Some(alerts_text())
 }
 
-const HELP: &str = "<b>Swifteye snipe bot</b>\n\n<b>Now</b>\n/status · /now · /open · /today · /hours\n\n<b>Wallets</b>\n/real · /paper · /account · /balance · /balancepaper\n\n<b>Results</b>\n/trades · /last · /chart · /best · /worst · /week · /stats · /sports · /trial · /favs\n\n<b>Real run</b>\n/runstatus · /safety · /twins · /compare · /runs\n/extend 4 · /until 22:00 · /realon · /stoprun · /realoff\n\n<b>How it works</b>\n/rules · /settings · /signals · /replay · /projected 24h · /timing · /log · /health\n\n<b>Controls</b>\n/kill · /unkill · /pause · /resume · /alerts\n/buys, /sells, /charts, /updates on|off\n\n<i>/realon starts real money (it asks you to confirm). Raising its amount is only on the Bots page.</i>";
+const HELP: &str = "<b>Swifteye snipe bot</b>\n\n<b>Now</b>\n/status · /now · /open · /today · /hours\n\n<b>Wallets</b>\n/real · /paper · /account · /balance · /balancepaper\n\n<b>Results</b>\n/trades · /last · /chart · /best · /worst · /week · /stats · /sports · /trial · /favs\n\n<b>Real run</b>\n/runstatus · /safety · /twins · /compare · /runs\n/extend 4 · /until 22:00 · /realon · /endrun · /stoprun · /realoff\n\n<b>How it works</b>\n/rules · /settings · /signals · /replay · /projected 24h · /timing · /log · /health\n\n<b>Controls</b>\n/kill · /unkill · /pause · /resume · /alerts\n/buys, /sells, /charts, /updates on|off\n\n<i>/realon starts real money (it asks you to confirm). Raising its amount is only on the Bots page.</i>";
 
 
 fn arb_text(a: &crate::arb::Arb) -> String {
@@ -2697,6 +3323,22 @@ mod bot_text_tests {
     }
 
     #[test]
+    fn the_timed_real_run_end_moves_by_until_and_extend() {
+        // 26 Nov 2026 14:08 Norway (13:08 UTC): a run armed 12:38 ends 16:38; the owner sends /until 06:00.
+        let now = 1_795_698_480_000;
+        let end = now + (2 * 60 + 30) * 60_000;
+        let t = run_new_end("06:00", false, end, now).expect("06:00 tomorrow is within 24 h");
+        assert_eq!(t - now, (15 * 60 + 52) * 60_000, "06:00 the next morning is 15 h 52 min after 14:08");
+        assert_eq!(run_new_end("4", true, end, now), Ok(end + 4 * 3_600_000), "/extend adds to the current end");
+        assert_eq!(run_new_end("4h", true, end, now), Ok(end + 4 * 3_600_000));
+        assert!(run_new_end("0", true, end, now).is_err() && run_new_end("25", true, end, now).is_err());
+        assert!(run_new_end("23", true, end, now).is_err(), "more than 24 h from now");
+        assert!(run_new_end("14:08", false, end, now).is_ok(), "a time just past means tomorrow, under 24 h away");
+        assert!(run_new_end("soon", false, end, now).is_err());
+        assert_eq!(run_new_end("15:00", false, end, now), Ok(now + 52 * 60_000), "sooner than the planned end is allowed");
+    }
+
+    #[test]
     fn spans_and_clock_times_read_right() {
         assert_eq!(span(28 * 60_000), "28 min");
         assert_eq!(span(3 * 3_600_000 + 28 * 60_000), "3 h 28 min");
@@ -2715,7 +3357,7 @@ mod bot_text_tests {
 
     #[test]
     fn every_listed_command_is_in_the_help() {
-        for c in ["/status", "/now", "/open", "/today", "/hours", "/real", "/paper", "/account", "/balance", "/trades", "/last", "/chart", "/best", "/worst", "/week", "/stats", "/sports", "/trial", "/favs", "/runstatus", "/runs", "/until", "/safety", "/twins", "/compare", "/extend", "/realon", "/stoprun", "/realoff", "/rules", "/settings", "/signals", "/replay", "/projected", "/timing", "/log", "/health", "/kill", "/unkill", "/pause", "/resume", "/alerts", "/buys", "/sells", "/charts", "/updates"] {
+        for c in ["/status", "/now", "/open", "/today", "/hours", "/real", "/paper", "/account", "/balance", "/trades", "/last", "/chart", "/best", "/worst", "/week", "/stats", "/sports", "/trial", "/favs", "/runstatus", "/runs", "/until", "/safety", "/twins", "/compare", "/extend", "/realon", "/endrun", "/stoprun", "/realoff", "/rules", "/settings", "/signals", "/replay", "/projected", "/timing", "/log", "/health", "/kill", "/unkill", "/pause", "/resume", "/alerts", "/buys", "/sells", "/charts", "/updates"] {
             assert!(HELP.contains(c), "{c} missing from the help");
         }
     }

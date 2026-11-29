@@ -65,6 +65,23 @@ def grid(line, t0, t1, step=1000):
 
 
 def lead_state(pm, sl, P=LEAD):
+    """See _lead_state_py (the reference). With numba (26 Nov 2026: this loop was ~0.18 s of every 0.8 s live decision)
+    the same loop runs compiled: the same operations in the same order, checked bit for bit against the reference on
+    recorded games (tools/maker/numba_parity.py). USE_NUMBA = False forces the reference."""
+    if not (USE_NUMBA and _NJIT):
+        return _lead_state_py(pm, sl, P)
+    x = np.ascontiguousarray(logit(pm), dtype=np.float64)
+    y = np.ascontiguousarray(logit(sl), dtype=np.float64)
+    a_b = 1 - 0.5 ** (1 / P['bias_half'])
+    a_st = 1 - 0.5 ** (1 / P['stale_half'])
+    a_s = 1 - 0.5 ** (1 / P['scale_half'])
+    beta = P['pass'] * (1 - math.exp(-P['kappa'] * P['horizon']))
+    state, E, Z, B, S, AGE, SH, EXP = _lead_kernel(x, y, float(a_b), float(a_st), float(a_s), float(P['z_on']), float(P['z_off']), float(P['scale_init']),
+                                                   float(P['scale_floor']), float(P['stale_s']), float(P['clip']), float(beta))
+    return {'state': state, 'e': E, 'z': Z, 'bias': B, 'scale': S, 'age': AGE, 'share': SH, 'exp': EXP}
+
+
+def _lead_state_py(pm, sl, P=LEAD):
     """pm, sl: probabilities on one grid (nan = none). Returns dict of arrays: state, e, z, bias, scale, age (s
     the gap has been open), share (cy / (cy + cx), the superline's part in opening it) and exp (expected
     Polymarket catch-up within P['horizon'] s, in probability)."""
@@ -125,6 +142,21 @@ def lead_state(pm, sl, P=LEAD):
 
 
 def trends(p, P=TREND):
+    """See _trends_py (the reference); compiled with numba as lead_state is, same checks."""
+    if not (USE_NUMBA and _NJIT):
+        return _trends_py(p, P)
+    x = np.ascontiguousarray(logit(p), dtype=np.float64)
+    U, D, ed, eo, ea, ep, ee, m, has_cur, cd, co, ca, cp = _trends_kernel(x, float(P['k']), float(P['h']))
+    eps = [{'dir': int(ed[j]), 'on': int(eo[j]), 'alarm': int(ea[j]), 'peak': int(ep[j]), 'end': int(ee[j])} for j in range(m)]
+    if has_cur:
+        eps.append({'dir': int(cd), 'on': int(co), 'alarm': int(ca), 'peak': int(cp), 'end': len(x) - 1, 'open': True})
+    for c in eps:
+        c['amp'] = float(x[c['peak']] - x[c['on']]) if not math.isnan(x[c['on']]) else float('nan')
+        c['p_on'], c['p_peak'] = float(p[c['on']]), float(p[c['peak']])
+    return eps, U, D
+
+
+def _trends_py(p, P=TREND):
     """Up/down trend waves of one series on the grid (index units). Returns (episodes, U, D): episodes are dicts
     dir (+1/-1), on (index of the level before the move), alarm (index it was detected), peak (index of the
     extreme level), end (index the CUSUM was back at 0, or the other side fired), amp (log-odds, signed),
@@ -181,6 +213,154 @@ def trends(p, P=TREND):
         c['amp'] = float(x[c['peak']] - x[c['on']]) if not math.isnan(x[c['on']]) else float('nan')
         c['p_on'], c['p_peak'] = float(p[c['on']]), float(p[c['peak']])
     return eps, U, D
+
+
+# ---------------------------------------------------------------- compiled (numba): the two reference loops, line for line
+USE_NUMBA = True
+try:
+    from numba import njit as _NJIT
+except Exception:            # no numba: the reference loops
+    _NJIT = None
+
+if _NJIT:
+    @_NJIT(cache=True)
+    def _lead_kernel(x, y, a_b, a_st, a_s, z_on, z_off, scale_init, scale_floor, stale_s, clip, beta):
+        n = x.shape[0]
+        state = np.full(n, UNKNOWN, dtype=np.int8)
+        E = np.full(n, np.nan)
+        Z = np.full(n, np.nan)
+        B = np.full(n, np.nan)
+        S = np.full(n, np.nan)
+        AGE = np.full(n, np.nan)
+        SH = np.full(n, np.nan)
+        EXP = np.full(n, np.nan)
+        has_b = False
+        b = 0.0
+        s = 0.0
+        open_ = False
+        xa = 0.0
+        ya = 0.0
+        age = 0
+        for i in range(n):
+            xi = x[i]
+            yi = y[i]
+            if math.isnan(xi) or math.isnan(yi):
+                continue
+            r = yi - xi
+            if not has_b:
+                b, s, xa, ya = r, scale_init, xi, yi
+                has_b = True
+            e = r - b
+            z = e / s
+            if not open_:
+                if abs(z) >= z_on:
+                    open_ = True
+                    age = 0
+                else:
+                    xa, ya = xi, yi
+            elif abs(z) < z_off:
+                open_ = False
+                xa, ya = xi, yi
+            if open_:
+                age += 1
+                sg = 1.0 if e > 0 else -1.0
+                cy = (yi - ya) * sg
+                cx = -(xi - xa) * sg
+                tot = max(cy, 0.0) + max(cx, 0.0)
+                SH[i] = max(cy, 0.0) / tot if tot > 0 else 0.5
+                if age > stale_s:
+                    st = STALE
+                elif cy >= cx:
+                    st = AHEAD_UP if e > 0 else AHEAD_DOWN
+                else:
+                    st = PM_AHEAD
+            else:
+                st = LEVEL
+            state[i] = st
+            E[i] = e
+            Z[i] = z
+            B[i] = b
+            S[i] = s
+            AGE[i] = age if open_ else 0
+            if st == AHEAD_UP or st == AHEAD_DOWN:
+                EXP[i] = 1 / (1 + math.exp(-(xi + beta * e))) - 1 / (1 + math.exp(-xi))
+            if st == STALE:
+                b += a_st * e
+            else:
+                b += a_b * max(-clip * s, min(clip * s, e))
+            if not open_:
+                s = max(scale_floor, s + a_s * (abs(e) * 1.2533 - s))
+        return state, E, Z, B, S, AGE, SH, EXP
+
+    @_NJIT(cache=True)
+    def _trends_kernel(x, k, h):
+        n = x.shape[0]
+        U = np.zeros(n)
+        D = np.zeros(n)
+        ed = np.empty(n, dtype=np.int64)
+        eo = np.empty(n, dtype=np.int64)
+        ea = np.empty(n, dtype=np.int64)
+        ep = np.empty(n, dtype=np.int64)
+        ee = np.empty(n, dtype=np.int64)
+        m = 0
+        u = 0.0
+        d = 0.0
+        u_on = 0
+        d_on = 0
+        has_cur = False
+        cd = 0
+        co = 0
+        ca = 0
+        cp = 0
+        has_last = False
+        last = 0.0
+        for i in range(n):
+            xi = x[i]
+            if math.isnan(xi):
+                U[i] = u
+                D[i] = d
+                continue
+            if not has_last:
+                last = xi
+                u_on = i
+                d_on = i
+                has_last = True
+                continue
+            dx = xi - last
+            last = xi
+            if u == 0:
+                u_on = i - 1
+            if d == 0:
+                d_on = i - 1
+            u = max(0.0, u + dx - k)
+            d = max(0.0, d - dx - k)
+            U[i] = u
+            D[i] = d
+            if has_cur:
+                if (cd > 0 and xi > x[cp]) or (cd < 0 and xi < x[cp]):
+                    cp = i
+                ended = (u == 0) if cd > 0 else (d == 0)
+                flipped = (d >= h) if cd > 0 else (u >= h)
+                if ended or flipped:
+                    ed[m] = cd
+                    eo[m] = co
+                    ea[m] = ca
+                    ep[m] = cp
+                    ee[m] = i
+                    m += 1
+                    has_cur = False
+            if not has_cur:
+                if u >= h:
+                    has_cur = True
+                    cd, co, ca, cp = 1, u_on, i, i
+                    d = 0.0
+                    D[i] = 0.0
+                elif d >= h:
+                    has_cur = True
+                    cd, co, ca, cp = -1, d_on, i, i
+                    u = 0.0
+                    U[i] = 0.0
+        return U, D, ed, eo, ea, ep, ee, m, has_cur, cd, co, ca, cp
 
 
 def lead_all(pm_line, sl_line, P=LEAD, T=TREND):

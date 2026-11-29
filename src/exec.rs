@@ -761,8 +761,45 @@ pub async fn pm_equity(http: &reqwest::Client, c: &PmCreds) -> Result<f64> {
         bail!("no Polymarket wallet saved");
     }
     let v: Value = http.get(format!("https://data-api.polymarket.com/v2/value?user={w}")).send().await?.json().await?;
-    let val = v.as_array().and_then(|a| a.first()).map(|x| &x["value"]).or(Some(&v["value"])).and_then(crate::books::num).context("no value in the reply")?;
+    let val = value_of(&v).context("no value in the reply")?;
     Ok(cash + val)
+}
+
+/// The positions' value in Polymarket's /v2/value reply: `[{"value": ..}]`, `{"value": ..}`, or (seen 26 Nov 2026:
+/// the maker's loss guard could not read the account) `{"data": {"proxy_wallet": .., "value": ..}}` / `{"data": [..]}`.
+fn value_of(v: &Value) -> Option<f64> {
+    [v.get(0).map(|x| &x["value"]), Some(&v["data"]["value"]), v["data"].get(0).map(|x| &x["value"]), Some(&v["value"])]
+        .into_iter()
+        .flatten()
+        .find_map(crate::books::num)
+}
+
+#[cfg(test)]
+mod value_reply_tests {
+    use super::*;
+    #[test]
+    fn every_shape_of_the_value_reply_is_read() {
+        assert_eq!(value_of(&json!({"data": {"proxy_wallet": "0xabc", "value": 0.0}})), Some(0.0));
+        assert_eq!(value_of(&json!({"data": {"value": "12.5"}})), Some(12.5));
+        assert_eq!(value_of(&json!({"data": [{"value": 3.25}]})), Some(3.25));
+        assert_eq!(value_of(&json!([{"user": "0xabc", "value": 7.0}])), Some(7.0));
+        assert_eq!(value_of(&json!({"value": 1.5})), Some(1.5));
+        assert_eq!(value_of(&json!({"data": {}})), None);
+        assert_eq!(value_of(&json!([])), None);
+    }
+
+    #[test]
+    fn both_shapes_of_the_positions_reply_are_read() {
+        let new = json!({"data": [{"token_id": "111", "current_size": 5.0, "status": "OPEN"}, {"token_id": "222", "current_size": "0.004"}, {"token_id": "333", "current_size": "19.2"}], "pagination": {}});
+        let h = held_of(&new);
+        assert_eq!((h.get("111").copied(), h.get("222"), h.get("333").copied()), (Some(5.0), None, Some(19.2)));
+        let old = json!([{"asset": "444", "size": 10.0}]);
+        assert_eq!(held_of(&old).get("444").copied(), Some(10.0));
+        assert!(held_of(&json!({"data": []})).is_empty());
+        let mixed = json!({"data": [{"token_id": "111", "current_size": 5.0, "status": "OPEN", "redeemable": false}, {"token_id": "555", "current_size": 5.0, "status": "REDEEMABLE", "redeemable": true}]});
+        let open = held_open(&mixed);
+        assert_eq!((open.get("111").copied(), open.get("555")), (Some(5.0), None));
+    }
 }
 
 // ---------------------------------------------------------------- one account, two bots
@@ -839,6 +876,46 @@ pub async fn claim(venue: crate::venue::V, db: &std::path::Path, http: &reqwest:
     Ok(w)
 }
 
+/// Token -> shares held, from Polymarket's /v2/positions reply in either shape seen: rows `[{"asset", "size"}]` (older) or
+/// `{"data": [{"token_id", "current_size", ...}], "pagination": ..}` (26 Nov 2026). Shares under 0.01 are left out.
+pub fn held_of(v: &Value) -> std::collections::HashMap<String, f64> {
+    let rows = v.as_array().cloned().or_else(|| v["data"].as_array().cloned()).or_else(|| v["positions"].as_array().cloned()).unwrap_or_default();
+    rows.iter()
+        .filter_map(|r| {
+            let t = r["token_id"].as_str().or_else(|| r["asset"].as_str())?.to_string();
+            let n = crate::books::num(&r["current_size"]).or_else(|| crate::books::num(&r["size"]))?;
+            (n >= 0.01).then_some((t, n))
+        })
+        .collect()
+}
+
+/// What the Polymarket account holds now: token -> shares.
+pub async fn pm_positions(http: &reqwest::Client, c: &PmCreds) -> Result<std::collections::HashMap<String, f64>> {
+    #[cfg(test)]
+    if TEST_CLOB.lock().is_some() {
+        bail!("the pretend exchange of a test: the account's positions are not read");
+    }
+    let w = c.wallet.trim().to_lowercase();
+    if w.is_empty() {
+        bail!("no Polymarket wallet saved");
+    }
+    let v: Value = http.get(format!("https://data-api.polymarket.com/v2/positions?user={w}&limit=500&sizeThreshold=0.01")).send().await?.json().await?;
+    Ok(held_open(&v))
+}
+
+/// Like held_of, without the positions of markets already RESOLVED ("redeemable": true or status REDEEMABLE): their game
+/// is over, they are paid (or worth nothing) at redemption and no longer trade. 26 Nov 2026: 5 shares of a lost match stayed
+/// on the account as redeemable and kept the keeper's books apart from the bot's.
+pub fn held_open(v: &Value) -> std::collections::HashMap<String, f64> {
+    let rows = v.as_array().cloned().or_else(|| v["data"].as_array().cloned()).or_else(|| v["positions"].as_array().cloned()).unwrap_or_default();
+    let done: std::collections::HashSet<String> = rows
+        .iter()
+        .filter(|r| r["redeemable"].as_bool() == Some(true) || r["status"].as_str().is_some_and(|x| x.eq_ignore_ascii_case("REDEEMABLE")))
+        .filter_map(|r| r["token_id"].as_str().or_else(|| r["asset"].as_str()).map(String::from))
+        .collect();
+    held_of(v).into_iter().filter(|(t, _)| !done.contains(t)).collect()
+}
+
 /// Positions the accounts actually hold: Polymarket token -> shares, Kalshi ticker -> contracts
 /// (+ Yes, - No).
 pub async fn holdings(http: &reqwest::Client, pm: &PmCreds, k: &KalshiCreds) -> (Result<std::collections::HashMap<String, f64>>, Result<std::collections::HashMap<String, f64>>) {
@@ -848,8 +925,7 @@ pub async fn holdings(http: &reqwest::Client, pm: &PmCreds, k: &KalshiCreds) -> 
             bail!("no Polymarket wallet saved");
         }
         let v: Value = http.get(format!("https://data-api.polymarket.com/v2/positions?user={w}&limit=500&sizeThreshold=0.01")).send().await?.json().await?;
-        let rows = v.as_array().cloned().or_else(|| v["positions"].as_array().cloned()).unwrap_or_default();
-        Ok(rows.iter().filter_map(|r| Some((r["asset"].as_str()?.to_string(), crate::books::num(&r["size"])?))).collect())
+        Ok(held_of(&v))
     };
     let kh = async {
         if !crate::kalacct::has_key(k) {

@@ -50,6 +50,9 @@ from makersim2 import align  # noqa: E402
 C = MN.C
 OUR = 20.0
 CONFIGS = [(calm, k, L) for calm in (1, 0) for k in (2, 3, 5) for L in (1, 2)]
+# 25 Nov 2026: slower reactions for the setting the bots run (any market, inside 2c+), appended so the older indexes
+# stay the same: what a bot 3 or 4 s late would have got (the Mac's live bots ran 1-4 s late that day).
+CONFIGS += [(0, 2, 3), (0, 2, 4)]
 FN = MN.NAMES + MN.HN + LF.QN + WD.DN + ['q_spread', 'q_price', 'q_live_min', 'q_k', 'q_L', 'q_calm']
 # REAL ORDER FLOW (added 24 Nov, last columns): Polymarket's public trades with sizes, seen from our side of the fill,
 # counted up to FLOW_LAG s before the decision (older than any error in where a trade was placed): signed shares the
@@ -178,7 +181,10 @@ def one(args):
                 dsec = max(k - L, 0)
                 fsec = max(dsec - lag, 0)
                 Fm.append((ci, m, (t0s + k) * 1000, sgn, q[j], min(OUR, size[j]), float(mark(np.array([k]), 60)[0]), float(mark(np.array([k]), 300)[0]), won, sp_i, float(k >= s0),
-                           spread[dsec] * 100, 0.0 if first[j] else 1.0, size[j]))
+                           spread[dsec] * 100, 0.0 if first[j] else 1.0, size[j],
+                           # column 14 (added 25 Nov, Mac; older files have 14 columns): how the trade printed against the best
+                           # quote of the second before, in cents from our side: 0 = at it, -2 = two cents THROUGH it (a sweep)
+                           float(sgn * (p[j] - prev[u[j]]) * 100)))
                 if okf[fsec]:
                     r = int(fi[fsec])
                     FX.append(np.concatenate([(FE if sgn > 0 else FEm)[r], [spread[dsec] * 100, q[j] if sgn > 0 else 1 - q[j], lm[r], par, L, calm], flow_feats(dsec, sgn)]))
@@ -203,8 +209,23 @@ def cmd_build(a):
     ms = sorted(int(os.path.basename(f)[:-5]) for f in glob.glob(os.path.join(a.signals, 'pm_trades', '*.json')))
     print(f'{len(ms)} games with public trades', flush=True)
     Fm, FX, ST, t0, done = [], [], [], time.time(), 0
-    with Pool(a.workers) as pool:
-        for k, r in enumerate(pool.imap_unordered(one, [(a.db, a.signals, m, a.lag, a.causal) for m in ms], chunksize=2)):
+    wal = a.db + '-wal'
+
+    def gentle():
+        """One game at a time in this process, and before each one a look at the live database's write-ahead file: while
+        it is over --wal-max MB, wait (up to a minute) for the collector to fold it back. Added 25 Nov 2026 on the Mac:
+        three workers reading the live 17 GB database kept a reader open all the time, the file reached 236 MB and the
+        paper bots' newest Polymarket row went 6 s stale."""
+        for m in ms:
+            for _ in range(60):
+                if not os.path.exists(wal) or os.path.getsize(wal) < a.wal_max * 1e6:
+                    break
+                time.sleep(1.0)
+            yield one((a.db, a.signals, m, a.lag, a.causal))
+    pool = None if a.wal_max else Pool(a.workers)
+    try:
+        it = gentle() if a.wal_max else pool.imap_unordered(one, [(a.db, a.signals, m, a.lag, a.causal) for m in ms], chunksize=2)
+        for k, r in enumerate(it):
             if r is not None:
                 Fm.append(r[0])
                 FX.append(r[1])
@@ -212,6 +233,9 @@ def cmd_build(a):
                 done += 1
             if (k + 1) % 200 == 0:
                 print(f'  {k + 1} of {len(ms)} games, {sum(len(x) for x in Fm):,} fills, {time.time() - t0:.0f} s', flush=True)
+    finally:
+        if pool is not None:
+            pool.close()
     M, _ = PT.load(a.signals)
     np.savez(os.path.join(a.signals, a.name), F=np.concatenate(Fm), FX=np.concatenate(FX), sports=np.array(sorted(set(M['sport'].tolist()))), games=np.array([done, len(ms)]))
     if a.lag == 0:        # per-second states: game, first in-play second (epoch s), seconds, result, sport; then flags / spread / bid / ask in cents, one after another
@@ -394,6 +418,7 @@ def main():
     ap.add_argument('--workers', type=int, default=20)
     ap.add_argument('--lag', type=int, default=0, help='read every input this many seconds before the decision (leak check)')
     ap.add_argument('--name', default='makersteer.npz')
+    ap.add_argument('--wal-max', type=float, default=0, help='gentle on a LIVE database: one game at a time, pausing while its write-ahead file is over this many MB (0 = the worker pool)')
     ap.add_argument('--causal', action='store_true', help='bookmaker lines without hindsight (waves.book_lines causal=True): what a live bot can compute; tools/maker needs this')
     a = ap.parse_args()
     (cmd_build if a.cmd == 'build' else cmd_test)(a)

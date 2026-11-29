@@ -45,7 +45,7 @@ class Sim:
     def set_days(self, days):
         self.days = list(days)
         ok = self.live & np.isin(self.rowday, self.days)
-        self.cands = {L: (lambda c: c[np.argsort(self.tms[c], kind='stable')])(np.flatnonzero((self.ci == MS.CONFIGS.index((0, 2, L))) & ok)) for L in (1, 2)}
+        self.cands = {L: (lambda c: c[np.argsort(self.tms[c], kind='stable')])(np.flatnonzero((self.ci == MS.CONFIGS.index((0, 2, L))) & ok)) for L in (1, 2, 3, 4) if (0, 2, L) in MS.CONFIGS}
         self.EV = {}
 
     def cfg(self, calm, k, L):

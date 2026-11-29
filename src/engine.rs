@@ -124,6 +124,14 @@ impl Depth {
     }
 }
 
+/// 28 Nov 2026: a token's top of book with our own resting real orders taken out (see maker::without_own).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct OwnTop {
+    pub bid: Option<f64>,
+    pub ask: Option<f64>,
+    pub depth: Depth,
+}
+
 /// Rows the store must persist.
 pub enum Write {
     Change(Change),
@@ -140,6 +148,9 @@ pub enum Write {
         ask: Option<f64>,
         last: Option<f64>,
         depth: Depth,
+        /// 28 Nov 2026 (the clean book): the same top of book WITHOUT our own resting real orders; None = we had none on
+        /// this token (the raw book is already clean).
+        own: Option<OwnTop>,
     },
     /// A SISTER market of a Polymarket game (map winner, totals, handicap, spread ...): the top of
     /// book of one of its two tokens. Recorded only: stored in `pm_sister_quotes`, never broadcast.
