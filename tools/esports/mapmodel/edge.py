@@ -28,6 +28,7 @@ sys.path.insert(0, HERE)
 from compare import sim, price_at  # noqa: E402
 
 TEST_FROM = '2026-11-16'
+TIE_FROM = '2026-06-20'      # events tied to bo3.gg matches from this day
 
 
 def events():
@@ -76,7 +77,7 @@ def build():
     for r in maps:
         by_match.setdefault(r['mid'], {})[r['n']] = r
     evs = events()
-    tied = tie(evs, [r for r in maps if r['day'] >= '2026-08-20'])
+    tied = tie(evs, [r for r in maps if r['day'] >= TIE_FROM])
     rows = []
     for e, mid, flip in tied:
         mw = [m for m in e['markets'] if m['type'] == 'moneyline'][0]

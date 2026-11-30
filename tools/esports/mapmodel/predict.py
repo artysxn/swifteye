@@ -8,6 +8,7 @@
 without a decider map the average of the remaining pool maps is used.
 """
 import argparse
+import json
 import math
 import os
 import sys
@@ -99,12 +100,67 @@ def main():
         print(f'{an} vs {bn}, Bo3 on {m1} ({o.picks[0]} pick), {m2} ({o.picks[1]} pick), decider {"/".join(cand)}:')
         print(f'  map 1 {pk(1, 0):.1%}   map 2 {pk(2, 0):.1%}   match {series(0, 0, 0):.1%}  for {an}')
         return
+    mr = map_ratings(D)
     if not o.map:
         for mp in POOL:
-            print(f'  {mp:8s} {p_map(D, x, w, a, b, mp):.1%}  {an} vs {bn} (nobody\'s pick, side unknown)')
+            print(f'  {mp:8s} model {p_map(D, x, w, a, b, mp):.1%}   map ratings {mr(a, b, mp):.1%}   '
+                  f'{an} vs {bn} (nobody\'s pick, side unknown)')
         return
     p = p_map(D, x, w, a, b, o.map, o.pick, o.start, {'a': 1, 'b': -1}.get(o.prev, 0))
-    print(f'{an} beats {bn} on {o.map}: {p:.1%}')
+    print(f'{an} beats {bn} on {o.map}: model {p:.1%}, map ratings {mr(a, b, o.map):.1%}')
+    if o.start or o.pick:
+        ps, parts = p_sides(D, x, a, b, o.map, o.start, o.pick)
+        print(f'  with start side / pick / pistol and side-round rates: {ps:.1%}   ({parts})')
+    print(f'  {o.map}, last 120 days: {an} {record(D, a, o.map)}, {bn} {record(D, b, o.map)}')
+
+
+def p_sides(D, x, a, b, mp, start, pick):
+    """The sides model (sides.py, best variant): teams + map + start side + pick + pistol and round rates by side."""
+    import sides as SD
+    sm = json.load(open(os.path.join(S.CACHE, 'sides_model.json')))
+    T = max(r['t'] for r in D.M) + 1
+    rates, _ = SD.make_rates(D.M)
+    f = SD.side_features(D, x, rates, a, b, mp, T, start, pick)
+    f['vrs'] = (latest_points(D, a) - latest_points(D, b)) / 400
+    f['comfort'] = math.log((1 + comfort(D, a, mp)) / (1 + comfort(D, b, mp)))
+    p = float(expit(sum(wt * f[c] for c, wt in zip(sm['cols'], sm['w']))))
+    ra, rb = rates(a, T, mp), rates(b, T, mp)
+    parts = (f'pistols on {mp}: CT {ra[("CT", "p", "m")]:.0%} / T {ra[("T", "p", "m")]:.0%} v '
+             f'CT {rb[("CT", "p", "m")]:.0%} / T {rb[("T", "p", "m")]:.0%}; rounds CT {ra[("CT", "r", "m")]:.0%} / '
+             f'T {ra[("T", "r", "m")]:.0%} v CT {rb[("CT", "r", "m")]:.0%} / T {rb[("T", "r", "m")]:.0%}')
+    return p, parts
+
+
+CAL = 0.51          # map ratings: confidence scale fitted on 15 Jul - 15 Nov (raw Elo differences are too sure)
+
+
+def map_ratings(D):
+    """P(a beats b on a map) from the per-map ratings (maprating.py), as of the newest result."""
+    import maprating as MR
+    M = D.M
+    T = max(r['t'] for r in M) + 1
+    kappa = MR.vrs_scale(M)
+    R = MR.ratings_at(M, T, kappa)
+    pts = MR.latest_points(M, T)
+
+    def strength(t, mp):
+        x = R.get(mp, {}).get(t)
+        v = 1000 + kappa * (pts.get(t, 300) - 300)
+        if x:
+            return (x[1] * x[0] + MR.K_VRS * v) / (x[1] + MR.K_VRS)
+        y = R['all'].get(t)
+        return y[0] if y else v
+    return lambda a, b, mp: float(expit(CAL * MR.L10 * (strength(a, mp) - strength(b, mp))))
+
+
+def record(D, team, mp):
+    now = max(r['t'] for r in D.M)
+    w = l = 0
+    for r in D.M:
+        if r['map'] == mp and now - r['t'] < 120 * S.DAY and team in (r['a'], r['b']):
+            won = (r['win'] == 1) == (r['a'] == team)
+            w, l = w + won, l + (not won)
+    return f'{w}-{l}'
 
 
 if __name__ == '__main__':

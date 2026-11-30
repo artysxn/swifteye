@@ -241,6 +241,40 @@ def race_prob(base, sd, pist, nu_m, rho, start):
     return out
 
 
+def rounds_dist(base, sd, pist, nu_m, rho, start):
+    """Distribution of a map's total rounds: columns 0..11 = regulation totals 13..24, column 12 = overtime (28+).
+    Same race as race_prob; start +1 / -1 / 0 as there."""
+    from math import comb
+    base, sd, pist, nu_m = (np.atleast_1d(np.asarray(v, dtype=float)) for v in (base, sd, pist, nu_m))
+    n = len(base)
+    out = np.zeros((n, 13))
+    starts = np.broadcast_to(np.asarray(start, dtype=float), (n,))
+    for s1 in (1.0, -1.0):
+        e1, e2 = base + s1 * sd, base - s1 * sd
+        q1, q2 = expit(pist + s1 * nu_m), expit(pist - s1 * nu_m)
+        d = np.zeros((n, 13))
+        for x1 in range(13):
+            px = q1 * (binom.pmf(x1 - 1, 11, expit(e1 + rho)) if x1 >= 1 else 0.0) \
+                + (1 - q1) * (binom.pmf(x1, 11, expit(e1 - rho)) if x1 <= 11 else 0.0)
+            for won_p in (1, 0):
+                pp = q2 if won_p else 1 - q2
+                xa, xb = x1 + won_p, 12 - x1 + (1 - won_p)
+                na, nb = 13 - xa, 13 - xb
+                p2 = expit(e2 + (rho if won_p else -rho))
+                w = px * pp
+                if na <= 0 or nb <= 0:
+                    d[:, 0] += w                                   # 13 rounds
+                    continue
+                for j in range(nb - 1):                            # a wins in regulation: b took j more rounds
+                    d[:, na + j] += w * comb(na - 1 + j, j) * p2 ** na * (1 - p2) ** j
+                for i in range(na - 1):                            # b wins in regulation
+                    d[:, nb + i] += w * comb(nb - 1 + i, i) * (1 - p2) ** nb * p2 ** i
+                d[:, 12] += w * comb(na + nb - 2, na - 1) * p2 ** (na - 1) * (1 - p2) ** (nb - 1)
+        wt = np.where(starts == 0, 0.5, np.where(starts == s1, 1.0, 0.0))
+        out += wt[:, None] * d
+    return out
+
+
 def preds_for(D, x, rows):
     ia = np.array([D.tix[r['a']] for r in rows])
     ib = np.array([D.tix[r['b']] for r in rows])
